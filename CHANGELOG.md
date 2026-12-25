@@ -1,9 +1,13 @@
 # Change Log
 
-All notable changes to the "editor-state-snapshot" extension will be documented in this file.
+## 0.1.0
 
-Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
+首个可用版本。
 
-## [Unreleased]
-
-- Initial release
+- 新增「保存快照 / 加载快照 / 删除快照 / 查看快照文件」四个命令，快照保存于 `.vscode/editor-state.json`。
+- 记录并恢复：分组顺序与几何布局（内部命令，失败自动降级）、标签页（文本 / diff / notebook / 自定义编辑器）、pinned / preview / 激活标签 / 激活组、可见文本编辑器的选区与滚动位置。
+- 加载为替换语义：缺失文件跳过并汇总；dirty 编辑器提供「保存并加载 / 放弃更改并加载 / 取消」。
+- 启动时按客户端本地哈希检测快照变化，支持 `prompt` / `auto` / `off`；自动保存支持变更防抖、定时、失焦三种触发方式与冲突处理（skip / overwrite / prompt）。
+- 状态栏显示最近保存时间与冲突状态，点击加载快照。
+- 声明 `extensionKind: ["ui"]`，适配 Remote-SSH 远程开发；工作区内文件按工作区相对路径保存。
+- 单元测试（node:test）与真实 VS Code 集成/启动流程测试。
