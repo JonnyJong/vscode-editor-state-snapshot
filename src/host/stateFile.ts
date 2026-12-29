@@ -4,6 +4,8 @@ import { STATE_DIR, STATE_FILE_NAME, type SnapshotFile } from '../core/model';
 import { SnapshotFormatError, hashSnapshot, parseSnapshot, serializeSnapshot } from '../core/serialize';
 
 export interface StateLocation {
+	/** Workspace folder or workspace-file directory that holds `.vscode`. */
+	base: vscode.Uri;
 	/** `<base>/.vscode/editor-state.json` as a URI (may be remote). */
 	file: vscode.Uri;
 	/** `<base>/.vscode` */
@@ -34,14 +36,14 @@ export function resolveStateLocation(): StateLocation | undefined {
 		return undefined;
 	}
 	const dir = vscode.Uri.joinPath(base, STATE_DIR);
-	return { dir, file: vscode.Uri.joinPath(dir, STATE_FILE_NAME) };
+	return { base, dir, file: vscode.Uri.joinPath(dir, STATE_FILE_NAME) };
 }
 
 export type DiskState =
 	| { status: 'missing' }
-	| { status: 'invalid'; message: string }
+	| { status: 'invalid'; message: string; sizeBytes?: number }
 	| { status: 'error'; message: string }
-	| { status: 'ok'; file: SnapshotFile; hash: string };
+	| { status: 'ok'; file: SnapshotFile; hash: string; sizeBytes: number };
 
 export function errorMessage(error: unknown): string {
 	if (error instanceof Error) {
@@ -66,23 +68,24 @@ export async function readState(location: StateLocation): Promise<DiskState> {
 		}
 		return { status: 'error', message: errorMessage(error) };
 	}
+	const sizeBytes = bytes.byteLength;
 	let text: string;
 	try {
 		text = new TextDecoder('utf-8').decode(bytes);
 	} catch (error) {
-		return { status: 'invalid', message: `无法解码快照文件：${errorMessage(error)}` };
+		return { status: 'invalid', message: `无法解码快照文件：${errorMessage(error)}`, sizeBytes };
 	}
 	if (text.charCodeAt(0) === 0xfeff) {
 		text = text.slice(1);
 	}
 	try {
 		const file = parseSnapshot(text);
-		return { status: 'ok', file, hash: hashSnapshot(file) };
+		return { status: 'ok', file, hash: hashSnapshot(file), sizeBytes };
 	} catch (error) {
 		if (error instanceof SnapshotFormatError) {
-			return { status: 'invalid', message: error.message };
+			return { status: 'invalid', message: error.message, sizeBytes };
 		}
-		return { status: 'invalid', message: errorMessage(error) };
+		return { status: 'invalid', message: errorMessage(error), sizeBytes };
 	}
 }
 

@@ -1,11 +1,13 @@
 import * as vscode from 'vscode';
 import { decideAutoSave, decideManualSave, decideStartup, type ConflictMode } from '../core/decisions';
+import { STATE_DIR, STATE_FILE_NAME } from '../core/model';
 import { buildSnapshotFile, hashSnapshot } from '../core/serialize';
 import { CONFIG_SECTION, lastSeenHashKey, type SnapshotSettings } from '../core/settings';
+import { buildSnapshotStatus, type SnapshotDiskState } from '../core/status';
 import { capturePayload } from './capture';
 import { readSettings } from './config';
 import { restoreSnapshot, type RestoreResult, type SkippedTab } from './restore';
-import { deleteState, errorMessage, readState, resolveStateLocation, writeState, type StateLocation } from './stateFile';
+import { deleteState, errorMessage, readState, resolveStateLocation, writeState, type DiskState, type StateLocation } from './stateFile';
 
 const NEED_WORKSPACE = '需要先打开一个文件夹或已保存的多根工作区，才能使用编辑器状态快照。';
 
@@ -47,7 +49,10 @@ export class SnapshotController implements vscode.Disposable {
 	private restoring = false;
 	private suppressTabEventsUntil = 0;
 	private lastConflictNotifiedKey?: string;
-	private lastSavedAt?: string;
+	private diskState?: SnapshotDiskState;
+	private fileWatcher?: vscode.FileSystemWatcher;
+	private diskRefreshTimer?: ReturnType<typeof setTimeout>;
+	private diskRefreshSeq = 0;
 	private conflictActive = false;
 	private disposed = false;
 	private readonly notifiedWriteErrors = new Set<string>();
@@ -72,17 +77,23 @@ export class SnapshotController implements vscode.Disposable {
 			vscode.window.tabGroups.onDidChangeTabs(() => this.onTabsChanged()),
 			vscode.window.tabGroups.onDidChangeTabGroups(() => this.onTabsChanged()),
 			vscode.window.onDidChangeWindowState((state) => {
-				if (!state.focused && this.settings.autoSaveEnabled && this.settings.autoSaveOnWindowBlur) {
+				if (state.focused) {
+					this.scheduleDiskRefresh(0);
+					return;
+				}
+				if (this.settings.autoSaveEnabled && this.settings.autoSaveOnWindowBlur) {
 					void this.autoSave('blur');
 				}
 			}),
 			vscode.workspace.onDidChangeConfiguration((event) => this.onConfigurationChanged(event)),
 			vscode.workspace.onDidChangeWorkspaceFolders(() => {
-				void this.refreshStatusFromDisk();
+				this.resetFileWatcher();
+				this.scheduleDiskRefresh(0);
 			}),
 		);
 
 		this.applyIntervalTimer();
+		this.resetFileWatcher();
 		void this.refreshStatusFromDisk();
 		this.startupTimer = setTimeout(() => {
 			this.startupTimer = undefined;
@@ -96,6 +107,7 @@ export class SnapshotController implements vscode.Disposable {
 		}
 		this.settings = readSettings();
 		this.applyIntervalTimer();
+		this.resetFileWatcher();
 		this.updateStatusBar();
 		void this.refreshStatusFromDisk();
 	}
@@ -153,15 +165,80 @@ export class SnapshotController implements vscode.Disposable {
 	}
 
 	private async refreshStatusFromDisk(): Promise<void> {
+		const seq = ++this.diskRefreshSeq;
 		const location = resolveStateLocation();
 		if (!location) {
-			this.lastSavedAt = undefined;
+			this.diskState = undefined;
+			this.conflictActive = false;
 			this.updateStatusBar();
 			return;
 		}
 		const disk = await readState(location);
-		this.lastSavedAt = disk.status === 'ok' ? disk.file.savedAt : undefined;
+		if (seq !== this.diskRefreshSeq || this.disposed) {
+			return;
+		}
+		const lastSeen = this.getLastSeen(location);
+		this.diskState = this.diskViewFrom(disk, lastSeen);
+		if (this.conflictActive && (disk.status === 'missing' || (disk.status === 'ok' && disk.hash === lastSeen))) {
+			this.conflictActive = false;
+			this.lastConflictNotifiedKey = undefined;
+		}
 		this.updateStatusBar();
+	}
+
+	private diskViewFrom(disk: DiskState, lastSeen: string | undefined): SnapshotDiskState {
+		switch (disk.status) {
+			case 'missing':
+				return { status: 'missing' };
+			case 'invalid':
+				return { status: 'invalid', message: disk.message, sizeBytes: disk.sizeBytes };
+			case 'error':
+				return { status: 'invalid', message: `读取快照失败：${disk.message}` };
+			case 'ok':
+				return {
+					status: 'ok',
+					savedAt: disk.file.savedAt,
+					groups: disk.file.groups.length,
+					tabs: countTabs(disk.file),
+					sizeBytes: disk.sizeBytes,
+					external: disk.hash !== lastSeen,
+				};
+		}
+	}
+
+	/** Coalesces watcher/focus refreshes; stale reads are discarded via `diskRefreshSeq`. */
+	private scheduleDiskRefresh(delay = 200): void {
+		if (this.disposed) {
+			return;
+		}
+		if (this.diskRefreshTimer) {
+			clearTimeout(this.diskRefreshTimer);
+		}
+		this.diskRefreshTimer = setTimeout(() => {
+			this.diskRefreshTimer = undefined;
+			void this.refreshStatusFromDisk();
+		}, delay);
+	}
+
+	private resetFileWatcher(): void {
+		this.fileWatcher?.dispose();
+		this.fileWatcher = undefined;
+		if (!this.settings.statusBarEnabled) {
+			return;
+		}
+		const location = resolveStateLocation();
+		if (!location) {
+			return;
+		}
+		// Watch the workspace base (not `.vscode`, which may not exist yet) for this single file.
+		const watcher = vscode.workspace.createFileSystemWatcher(
+			new vscode.RelativePattern(location.base, `${STATE_DIR}/${STATE_FILE_NAME}`),
+		);
+		const onFileEvent = (): void => this.scheduleDiskRefresh();
+		watcher.onDidCreate(onFileEvent);
+		watcher.onDidChange(onFileEvent);
+		watcher.onDidDelete(onFileEvent);
+		this.fileWatcher = watcher;
 	}
 
 	private updateStatusBar(): void {
@@ -169,25 +246,34 @@ export class SnapshotController implements vscode.Disposable {
 		if (!statusBar) {
 			return;
 		}
-		const location = resolveStateLocation();
-		if (!this.settings.statusBarEnabled || !location) {
+		if (!this.settings.statusBarEnabled || !resolveStateLocation()) {
 			statusBar.hide();
 			return;
 		}
-		if (this.conflictActive) {
-			statusBar.text = '$(warning) 快照冲突';
-			statusBar.tooltip = '快照文件已被其他窗口或机器更新，自动保存已跳过。点击加载快照。';
-			statusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-		} else {
-			statusBar.backgroundColor = undefined;
-			if (this.lastSavedAt) {
-				statusBar.text = `$(history) 快照 ${formatTime(this.lastSavedAt)}`;
-				statusBar.tooltip = `编辑器状态快照（.vscode/editor-state.json）\n最近保存：${this.lastSavedAt}\n点击加载快照`;
-			} else {
-				statusBar.text = '$(history) 快照（无）';
-				statusBar.tooltip = '尚未保存编辑器状态快照。点击尝试加载。';
-			}
-		}
+		const status = buildSnapshotStatus({
+			now: new Date(),
+			conflict: this.conflictActive,
+			disk: this.diskState ?? { status: 'missing' },
+		});
+		statusBar.text = status.text;
+		const tooltip = new vscode.MarkdownString(status.tooltip);
+		tooltip.isTrusted = true;
+		tooltip.supportThemeIcons = true;
+		statusBar.tooltip = tooltip;
+		statusBar.backgroundColor =
+			status.background === 'warning'
+				? new vscode.ThemeColor('statusBarItem.warningBackground')
+				: status.background === 'error'
+					? new vscode.ThemeColor('statusBarItem.errorBackground')
+					: undefined;
+		statusBar.color =
+			status.foreground === 'warning'
+				? new vscode.ThemeColor('statusBarItem.warningForeground')
+				: status.foreground === 'error'
+					? new vscode.ThemeColor('statusBarItem.errorForeground')
+					: status.foreground === 'disabled'
+						? new vscode.ThemeColor('disabledForeground')
+						: undefined;
 		statusBar.show();
 	}
 
@@ -199,10 +285,9 @@ export class SnapshotController implements vscode.Disposable {
 	private async writeAndAcknowledge(location: StateLocation, snapshot: ReturnType<typeof buildSnapshotFile>, candidateHash: string): Promise<void> {
 		await writeState(location, snapshot);
 		await this.setLastSeen(location, candidateHash);
-		this.lastSavedAt = snapshot.savedAt;
 		this.conflictActive = false;
 		this.lastConflictNotifiedKey = undefined;
-		this.updateStatusBar();
+		await this.refreshStatusFromDisk();
 	}
 
 	/** Marks a conflict and (optionally) shows one notification per external snapshot version. */
@@ -302,10 +387,7 @@ export class SnapshotController implements vscode.Disposable {
 						if (diskHash !== lastSeen) {
 							await this.setLastSeen(location, diskHash);
 						}
-						this.lastSavedAt = disk.file.savedAt;
-						this.conflictActive = false;
-						this.lastConflictNotifiedKey = undefined;
-						this.updateStatusBar();
+						await this.refreshStatusFromDisk();
 					}
 					return;
 				case 'write':
@@ -366,10 +448,9 @@ export class SnapshotController implements vscode.Disposable {
 				});
 				if (action === 'noop') {
 					await this.setLastSeen(location, disk.hash);
-					this.lastSavedAt = disk.file.savedAt;
 					this.conflictActive = false;
 					this.lastConflictNotifiedKey = undefined;
-					this.updateStatusBar();
+					await this.refreshStatusFromDisk();
 					void vscode.window.showInformationMessage('编辑器状态快照已是最新，无需保存。');
 					return true;
 				}
@@ -437,10 +518,9 @@ export class SnapshotController implements vscode.Disposable {
 
 			if (result.status === 'loaded') {
 				await this.setLastSeen(location, disk.hash);
-				this.lastSavedAt = disk.file.savedAt;
 				this.conflictActive = false;
 				this.lastConflictNotifiedKey = undefined;
-				this.updateStatusBar();
+				await this.refreshStatusFromDisk();
 				const parts = [`已加载编辑器状态快照：恢复 ${result.opened} 个编辑器`];
 				if (result.skipped.length > 0) {
 					parts.push(`跳过 ${result.skipped.length} 个（${summarizeSkipped(result.skipped)}）`);
@@ -474,13 +554,15 @@ export class SnapshotController implements vscode.Disposable {
 		this.settings = settings;
 		const location = resolveStateLocation();
 		if (!location) {
+			this.diskState = undefined;
 			this.updateStatusBar();
 			return;
 		}
 		const disk = await readState(location);
+		const lastSeen = this.getLastSeen(location);
+		this.diskState = this.diskViewFrom(disk, lastSeen);
+		this.updateStatusBar();
 		if (disk.status === 'missing') {
-			this.lastSavedAt = undefined;
-			this.updateStatusBar();
 			return;
 		}
 		if (disk.status === 'error') {
@@ -491,10 +573,7 @@ export class SnapshotController implements vscode.Disposable {
 			void vscode.window.showWarningMessage(`编辑器状态快照文件无法解析：${disk.message}`);
 			return;
 		}
-		this.lastSavedAt = disk.file.savedAt;
-		this.updateStatusBar();
 
-		const lastSeen = this.getLastSeen(location);
 		let currentHash: string | undefined;
 		if (disk.hash !== lastSeen && settings.autoLoadMode !== 'off') {
 			try {
@@ -515,6 +594,7 @@ export class SnapshotController implements vscode.Disposable {
 				return;
 			case 'ack':
 				await this.setLastSeen(location, disk.hash);
+				await this.refreshStatusFromDisk();
 				return;
 			case 'load':
 				await this.load(location, false);
@@ -555,10 +635,9 @@ export class SnapshotController implements vscode.Disposable {
 		try {
 			await deleteState(location);
 			await this.setLastSeen(location, undefined);
-			this.lastSavedAt = undefined;
 			this.conflictActive = false;
 			this.lastConflictNotifiedKey = undefined;
-			this.updateStatusBar();
+			await this.refreshStatusFromDisk();
 			void vscode.window.showInformationMessage('已删除编辑器状态快照。');
 		} catch (error) {
 			void vscode.window.showErrorMessage(`删除快照失败：${errorMessage(error)}`);
@@ -601,6 +680,13 @@ export class SnapshotController implements vscode.Disposable {
 			clearInterval(this.intervalTimer);
 			this.intervalTimer = undefined;
 		}
+		if (this.diskRefreshTimer) {
+			clearTimeout(this.diskRefreshTimer);
+			this.diskRefreshTimer = undefined;
+		}
+		this.fileWatcher?.dispose();
+		this.fileWatcher = undefined;
+		this.diskState = undefined;
 		for (const disposable of this.disposables.splice(0)) {
 			disposable.dispose();
 		}

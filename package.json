@@ -3,7 +3,7 @@
   "displayName": "Editor State Snapshot",
   "description": "Save and restore VS Code editor state (open editors, groups, layout) to workspace .vscode directory.",
   "publisher": "jonnyjong",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "engines": {
     "vscode": "^1.150.0"
   },
@@ -154,7 +154,7 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "在状态栏显示快照最近保存时间与冲突提示，点击状态栏加载快照。"
+          "description": "在状态栏显示快照状态（图标/时间/冲突/异常），悬停显示详情与操作入口，点击加载快照。"
         }
       }
     }
